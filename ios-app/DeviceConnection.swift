@@ -343,10 +343,6 @@ final class DeviceConnection {
         directFailed && (hasRemotePairing || lockdownWorks) && backupOn()
     }
 
-    /// A failed or revoked LAN check must stay distinct from a connection
-    /// that never had a network restriction.
-    private typealias LANCheck = (required: Bool, target: NetworkStatus.LANLoopbackTarget?)
-
     /// Opens the tunnel and RSD handshake to this iPhone: over the direct route
     /// (`connectDirectLockdown`), which needs no VPN but a lockdown record in the
     /// pairing file, or without one, or when that doesn't open, over the loopback
@@ -373,6 +369,10 @@ final class DeviceConnection {
     /// (`Engine.canMintLockdownRecord`).
     func connect(deviceIP: String, pairingFilePath: String, hostname: String = "SideInstaller",
                  allowLockdownMinting: Bool = true) throws {
+        // Remember the restriction before trying the direct route. Turning the
+        // switch off mid-dial mustn't turn this attempt into an unrestricted one.
+        let savedLAN = allowLockdownMinting ? Engine.savedLANNetwork : nil
+
         // Mobile Data Mode keeps the tunnel open while it answers: a new one
         // would be refused on mobile data alone. Only this iPhone's own, never
         // another iPhone's (Side by Side, the one caller that can't mint).
@@ -397,17 +397,18 @@ final class DeviceConnection {
         // unless the record itself was refused and there's no other.
         let backupOn = NetworkStatus.loopbackTunnelUp(deviceIP: deviceIP)
         let goesDirect = allowLockdownMinting && kind.hasLockdown && DirectLockdownTransport.isAvailable
-        // Verify once on the device queue, only when the backup is needed.
-        lazy var lanCheck: LANCheck = {
-            guard allowLockdownMinting, Engine.savedLANNetwork != nil else { return (false, nil) }
-            guard !backupOn,
+        let vpnSource = savedLAN == nil ? nil : NetworkStatus.tunnelSource(to: deviceIP)
+        // Probe only if the backup is needed.
+        lazy var lanTarget: NetworkStatus.LANLoopbackTarget? = {
+            guard let savedLAN, vpnSource == nil, !backupOn,
                   let target = Engine.allowedLANLoopbackTarget(deviceIP: deviceIP),
+                  target.network == savedLAN,
                   si_loopback_check(deviceIP, NetworkStatus.lanLoopbackTimeoutMS) == 0,
-                  Engine.allowedLANLoopbackTarget(deviceIP: deviceIP) == target else { return (true, nil) }
-            return (true, target)
+                  Engine.allowedLANLoopbackTarget(deviceIP: deviceIP) == target else { return nil }
+            return target
         }()
         let backupFirst = goesDirect && Self.triesBackupFirst(
-            directFailed: DirectLockdownTransport.failedHere(), backupOn: backupOn || lanCheck.target != nil,
+            directFailed: DirectLockdownTransport.failedHere(), backupOn: backupOn || lanTarget != nil,
             hasRemotePairing: kind.hasRemotePairing, lockdownWorks: Engine.lockdownWorksOverLoopback)
         if backupFirst {
             Engine.shared.log("The direct route didn't open on this network before, and the backup connection is on: using that first.")
@@ -416,7 +417,27 @@ final class DeviceConnection {
             if !kind.hasRemotePairing, Self.recordWasRefused(failure) { throw recordRefused(failure, deviceIP: deviceIP) }
         }
 
-        let fallbackRoute: Route = lanCheck.target != nil ? .lanLoopback : (backupOn ? .backup : .direct)
+        // A retry must still use the route we checked. A newly connected VPN
+        // can't stand in for a verified LAN route, or vice versa.
+        func checkRoute() throws {
+            guard allowLockdownMinting else { return }
+            if savedLAN == nil, Engine.savedLANNetwork == nil { return }
+            if let vpnSource, NetworkStatus.tunnelSource(to: deviceIP) == vpnSource { return }
+            if let lanTarget, Engine.allowedLANLoopbackTarget(deviceIP: deviceIP) == lanTarget { return }
+            throw TunnelError(kind: TunnelFailureRsdUnreachable,
+                              advice: ConnectionHelp.couldNotConnect(opensDirectly: kind.hasLockdown),
+                              underlying: fail("no verified loopback route to \(deviceIP)"))
+        }
+
+        func recordRoute() throws {
+            do {
+                try checkRoute()
+            } catch {
+                disconnect()
+                throw error
+            }
+            route = lanTarget != nil ? .lanLoopback : (backupOn ? .backup : .direct)
+        }
 
         // Prefer RPPairing where lockdownd hangs up on the loopback (iOS 26.4
         // and later, so every iOS that pairs itself), lockdown otherwise. With
@@ -437,9 +458,9 @@ final class DeviceConnection {
         let lockdownClosedHere = allowLockdownMinting && !Engine.lockdownWorksOverLoopback
         for (index, useRemotePairing) in routes.enumerated() {
             do {
-                if allowLockdownMinting {
+                if allowLockdownMinting, savedLAN == nil {
                     try requireInReach(deviceIP, port: useRemotePairing ? Self.rsdPort : Self.lockdownPort,
-                                       opensDirectly: kind.hasLockdown, lanCheck: lanCheck)
+                                       opensDirectly: kind.hasLockdown)
                 }
                 if useRemotePairing {
                     // Another iPhone's listener (Side by Side, the one caller
@@ -448,16 +469,17 @@ final class DeviceConnection {
                     try connectRemotePairing(deviceIP: deviceIP,
                                              pairingFilePath: pairingFilePath,
                                              hostname: hostname,
-                                             findsMovedPort: allowLockdownMinting)
+                                             findsMovedPort: allowLockdownMinting,
+                                             checkRoute: checkRoute)
                 } else {
                     try connectCoreDeviceProxy(deviceIP: deviceIP,
                                                pairingFilePath: pairingFilePath,
-                                               hostname: hostname)
+                                               hostname: hostname, checkRoute: checkRoute)
                 }
                 if allowLockdownMinting {
-                    route = fallbackRoute
+                    try recordRoute()
                     // Reached with no VPN on all the same, so none is needed here.
-                    if fallbackRoute == .direct { DirectLockdownTransport.dialEnded(opened: true) }
+                    if route == .direct { DirectLockdownTransport.dialEnded(opened: true) }
                 }
                 return
             } catch {
@@ -479,9 +501,11 @@ final class DeviceConnection {
         // which lockdownd can create directly on its own port (before iOS 26.4).
         if canMintLockdownRecord {
             do {
-                try requireInReach(deviceIP, port: Self.lockdownPort, opensDirectly: false, lanCheck: lanCheck)
-                try connectByMintingLockdownRecord(deviceIP: deviceIP, hostname: hostname)
-                route = fallbackRoute
+                if savedLAN == nil {
+                    try requireInReach(deviceIP, port: Self.lockdownPort, opensDirectly: false)
+                }
+                try connectByMintingLockdownRecord(deviceIP: deviceIP, hostname: hostname, checkRoute: checkRoute)
+                try recordRoute()
                 return
             } catch {
                 Engine.shared.log("Pairing with lockdown didn't open a tunnel either (\(error)).")
@@ -526,17 +550,8 @@ final class DeviceConnection {
     /// loopback's routes would find out too, but only after waiting for as long
     /// as TCP does, or knocking on every port of whatever holds that address on
     /// the network. The backup is asked for in a moment this way.
-    private func requireInReach(_ deviceIP: String, port: UInt16, opensDirectly: Bool,
-                                lanCheck: LANCheck) throws {
-        // Recheck before each pairing attempt. An open port alone mustn't
-        // override a saved network restriction or a failed LAN probe.
-        if let target = lanCheck.target, Engine.allowedLANLoopbackTarget(deviceIP: deviceIP) == target { return }
+    private func requireInReach(_ deviceIP: String, port: UInt16, opensDirectly: Bool) throws {
         guard NetworkStatus.tunnelSource(to: deviceIP) == nil else { return }
-        if lanCheck.required || Engine.savedLANNetwork != nil {
-            throw TunnelError(kind: TunnelFailureRsdUnreachable,
-                              advice: ConnectionHelp.couldNotConnect(opensDirectly: opensDirectly),
-                              underlying: fail("no verified LAN loopback route to \(deviceIP)"))
-        }
         let reach = NetworkStatus.probeConnect(host: deviceIP, port: port, timeout: 1500)
         if case .connected = reach { return }
         let raw = fail("no VPN carries \(deviceIP), and nothing answers at port \(port) (\(reach))")
@@ -561,7 +576,8 @@ final class DeviceConnection {
     /// as the listener isn't dialled: one that never answers, as the iPhone's
     /// other listeners don't, would hold up the dial for all of its 30 s.
     private func connectRemotePairing(deviceIP: String, pairingFilePath: String,
-                                      hostname: String, findsMovedPort: Bool) throws {
+                                      hostname: String, findsMovedPort: Bool,
+                                      checkRoute: () throws -> Void) throws {
         var pf: OpaquePointer?
         try pairingFilePath.withCString { p in
             try check(rp_pairing_file_read(p, &pf), "failed to read pairing file at \(pairingFilePath)")
@@ -576,6 +592,7 @@ final class DeviceConnection {
         /// Nil when the tunnel came up on `port`.
         func reach(_ port: UInt16) throws -> Miss? {
             if findsMovedPort {
+                try checkRoute()
                 let probe = Self.probeListener(deviceIP: deviceIP, port: port)
                 switch probe.result {
                 case .took:
@@ -589,6 +606,7 @@ final class DeviceConnection {
                     break
                 }
             }
+            try checkRoute()
             guard let failure = try dialRemotePairing(pairingFile, deviceIP: deviceIP, port: port,
                                                       hostname: hostname, candidates: candidates)
             else { return nil }
@@ -631,6 +649,7 @@ final class DeviceConnection {
         }
         if findsMovedPort, let notThere = miss.notThere {
             passed.append(port)
+            try checkRoute()
             let advert = NetworkStatus.ownRemotePairingAdvert()
             Engine.shared.log("Port \(port) \(notThere). This iPhone's remote pairing advertisement: \(advert.summary).")
             if let moved = advert.port, !passed.contains(moved) {
@@ -654,6 +673,7 @@ final class DeviceConnection {
             // up, it's on another port.
             if miss.notThere != nil {
                 Engine.shared.log("Knocking on this iPhone's other ports for its remote pairing listener …")
+                try checkRoute()
                 let knock = Self.knockForListener(deviceIP: deviceIP, skipping: passed)
                 Engine.shared.log("Knocking on this iPhone's other ports: \(knock.summary).")
                 if let found = knock.port {
@@ -872,7 +892,8 @@ final class DeviceConnection {
     /// Without it, CoreDeviceProxy hangs up on the tunnel request
     /// (`LockdownHeartbeat`).
     private func connectCoreDeviceProxy(deviceIP: String, pairingFilePath: String,
-                                        hostname: String) throws {
+                                        hostname: String, checkRoute: () throws -> Void) throws {
+        try checkRoute()
         let provider = try lockdownProvider(deviceIP: deviceIP,
                                             pairingFilePath: pairingFilePath,
                                             hostname: hostname)
@@ -887,10 +908,12 @@ final class DeviceConnection {
             heartbeat = nil
             Self.releaseHeartbeat(previous)
         }
+        try checkRoute()
         let newHeartbeat = acquireHeartbeat(at: deviceIP) { startHeartbeat(provider, deviceIP: deviceIP) }
         var newAdapter: OpaquePointer?
         var newHandshake: OpaquePointer?
         do {
+            try checkRoute()
             try check(tunnel_create_usb(provider, &newAdapter, &newHandshake),
                       "CoreDeviceProxy tunnel failed (is a loopback VPN connected, device IP \(deviceIP), and is this pairing file this iPhone's?)")
             guard newAdapter != nil, newHandshake != nil else {
@@ -1196,14 +1219,15 @@ final class DeviceConnection {
     /// The record is stored and reused, because creating one shows a Trust
     /// prompt and uses a pairing slot. A new one is created only when the stored
     /// record no longer opens a tunnel (e.g. after a reset or restore).
-    private func connectByMintingLockdownRecord(deviceIP: String, hostname: String) throws {
+    private func connectByMintingLockdownRecord(deviceIP: String, hostname: String,
+                                                 checkRoute: () throws -> Void) throws {
         let stored = PrivateStore.lockdownPairRecord
         let storedSize = ((try? FileManager.default.attributesOfItem(atPath: stored.path)[.size]) as? Int) ?? 0
         if storedSize > 0 {
             do {
                 try connectCoreDeviceProxy(deviceIP: deviceIP,
                                            pairingFilePath: stored.path,
-                                           hostname: hostname)
+                                           hostname: hostname, checkRoute: checkRoute)
                 Engine.shared.log("Tunnel up over CoreDeviceProxy, with the lockdown pair record already stored here.")
                 return
             } catch {
@@ -1211,6 +1235,7 @@ final class DeviceConnection {
             }
         }
 
+        try checkRoute()
         Engine.shared.log("Asking lockdownd for a pair record — unlock this iPhone and tap Trust if it asks …")
         // A Trust prompt may appear: a 2FA sheet waits for it.
         Engine.shared.attention.begin()
@@ -1219,11 +1244,12 @@ final class DeviceConnection {
                                                   hostID: CompositePairingFile.hostID,
                                                   systemBUID: CompositePairingFile.systemBUID,
                                                   hostName: hostname)
+        try checkRoute()
         try record.write(to: stored, options: .atomic)
         Engine.shared.log("Lockdown pair record minted (\(record.count) bytes). Opening the tunnel over CoreDeviceProxy …")
         try connectCoreDeviceProxy(deviceIP: deviceIP,
                                    pairingFilePath: stored.path,
-                                   hostname: hostname)
+                                   hostname: hostname, checkRoute: checkRoute)
     }
 
     /// Runs the lockdown `Pair` handshake directly on lockdownd's port, with no
