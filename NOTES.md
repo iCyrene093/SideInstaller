@@ -2602,3 +2602,23 @@ only when it's set by hand. Typing `C02000000000` there still counts as another 
 
 Not verified: a real account with an identity made this way (a made-up one gets as far as the first answer),
 SideStore after a hand-over, Madeira, which gets the identity without its serial number, and an iPhone.
+
+## Loopback through a router (2026-12-30)
+
+Some routers can send connections to Device IP (usually `10.7.0.1`) back to the iPhone that
+opened them. With WireGuard those connections stay on the phone. With a router they leave it,
+and a gateway could return the probe but answer the pairing ports itself. That's why this is
+off by default and the switch says to use it only on a network you control.
+
+The switch remembers one network, the outgoing interface and IPv4 subnet on the route to
+Device IP. A new DHCP lease on that subnet keeps the choice. A different interface or subnet
+turns the switch off until you return, and enabling it there replaces the saved network.
+Two networks using the same interface and subnet look alike. The old global switch can't
+tell us which network the user meant, so anyone who had it on needs to opt in again.
+
+With no loopback VPN, `si_loopback_check` listens on a temporary port, dials Device IP at that
+port and waits up to 500 ms for the connection to come back from Device IP. The status check
+shares an in-flight probe and caches either answer for 5 s. A change of source address,
+network or Device IP invalidates it. The device queue checks again when it needs the backup
+and rechecks the route before each pairing attempt. A listening pairing port alone can't
+override the saved network or a failed probe. A successful LAN check never marks a VPN as on.
