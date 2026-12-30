@@ -3868,14 +3868,12 @@ final class Engine {
         }
         let task = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled else { return }
-            guard Self.allowedLANLoopbackTarget(deviceIP: self.deviceHost) == target else {
-                self.lanProbe?.finished = .distantPast
-                self.refreshNetworkStatus()
-                return
-            }
-            let returned = await Loopback.loopsBack(target.deviceIP, wait: NetworkStatus.lanLoopbackTimeoutMS)
+            let allowed = Self.allowedLANLoopbackTarget(deviceIP: self.deviceHost) == target
+            let returned = allowed
+                ? await Loopback.loopsBack(target.deviceIP, wait: NetworkStatus.lanLoopbackTimeoutMS) : false
             guard !Task.isCancelled else { return }
-            guard Self.allowedLANLoopbackTarget(deviceIP: self.deviceHost) == target else {
+            guard allowed, Self.allowedLANLoopbackTarget(deviceIP: self.deviceHost) == target else {
+                self.selectedLAN = Self.savedLANNetwork
                 self.lanProbe?.finished = .distantPast
                 self.refreshNetworkStatus()
                 return
@@ -5557,7 +5555,11 @@ final class Engine {
             let lanTarget = lanLoopbackConnected ? lanProbe?.target : nil
             do {
                 try await onDeviceQueue {
-                    if let lanTarget, Self.allowedLANLoopbackTarget(deviceIP: ip) != lanTarget { throw error }
+                    if let lanTarget {
+                        guard Self.allowedLANLoopbackTarget(deviceIP: ip) == lanTarget else { throw error }
+                    } else if Self.savedLANNetwork != nil, NetworkStatus.tunnelSource(to: ip) == nil {
+                        throw error
+                    }
                     try self.connection.requestDeveloperModeOverLockdown(request, deviceIP: ip,
                                                                          pairingFilePath: path)
                 }

@@ -343,6 +343,10 @@ final class DeviceConnection {
         directFailed && (hasRemotePairing || lockdownWorks) && backupOn()
     }
 
+    /// A failed or revoked LAN check must stay distinct from a connection
+    /// that never had a network restriction.
+    private typealias LANCheck = (required: Bool, target: NetworkStatus.LANLoopbackTarget?)
+
     /// Opens the tunnel and RSD handshake to this iPhone: over the direct route
     /// (`connectDirectLockdown`), which needs no VPN but a lockdown record in the
     /// pairing file, or without one, or when that doesn't open, over the loopback
@@ -394,15 +398,16 @@ final class DeviceConnection {
         let backupOn = NetworkStatus.loopbackTunnelUp(deviceIP: deviceIP)
         let goesDirect = allowLockdownMinting && kind.hasLockdown && DirectLockdownTransport.isAvailable
         // Verify once on the device queue, only when the backup is needed.
-        lazy var lanTarget: NetworkStatus.LANLoopbackTarget? = {
-            guard allowLockdownMinting, !backupOn,
+        lazy var lanCheck: LANCheck = {
+            guard allowLockdownMinting, Engine.savedLANNetwork != nil else { return (false, nil) }
+            guard !backupOn,
                   let target = Engine.allowedLANLoopbackTarget(deviceIP: deviceIP),
                   si_loopback_check(deviceIP, NetworkStatus.lanLoopbackTimeoutMS) == 0,
-                  Engine.allowedLANLoopbackTarget(deviceIP: deviceIP) == target else { return nil }
-            return target
+                  Engine.allowedLANLoopbackTarget(deviceIP: deviceIP) == target else { return (true, nil) }
+            return (true, target)
         }()
         let backupFirst = goesDirect && Self.triesBackupFirst(
-            directFailed: DirectLockdownTransport.failedHere(), backupOn: backupOn || lanTarget != nil,
+            directFailed: DirectLockdownTransport.failedHere(), backupOn: backupOn || lanCheck.target != nil,
             hasRemotePairing: kind.hasRemotePairing, lockdownWorks: Engine.lockdownWorksOverLoopback)
         if backupFirst {
             Engine.shared.log("The direct route didn't open on this network before, and the backup connection is on: using that first.")
@@ -411,7 +416,7 @@ final class DeviceConnection {
             if !kind.hasRemotePairing, Self.recordWasRefused(failure) { throw recordRefused(failure, deviceIP: deviceIP) }
         }
 
-        let fallbackRoute: Route = lanTarget != nil ? .lanLoopback : (backupOn ? .backup : .direct)
+        let fallbackRoute: Route = lanCheck.target != nil ? .lanLoopback : (backupOn ? .backup : .direct)
 
         // Prefer RPPairing where lockdownd hangs up on the loopback (iOS 26.4
         // and later, so every iOS that pairs itself), lockdown otherwise. With
@@ -434,7 +439,7 @@ final class DeviceConnection {
             do {
                 if allowLockdownMinting {
                     try requireInReach(deviceIP, port: useRemotePairing ? Self.rsdPort : Self.lockdownPort,
-                                       opensDirectly: kind.hasLockdown, lanTarget: lanTarget)
+                                       opensDirectly: kind.hasLockdown, lanCheck: lanCheck)
                 }
                 if useRemotePairing {
                     // Another iPhone's listener (Side by Side, the one caller
@@ -474,7 +479,7 @@ final class DeviceConnection {
         // which lockdownd can create directly on its own port (before iOS 26.4).
         if canMintLockdownRecord {
             do {
-                try requireInReach(deviceIP, port: Self.lockdownPort, opensDirectly: false, lanTarget: lanTarget)
+                try requireInReach(deviceIP, port: Self.lockdownPort, opensDirectly: false, lanCheck: lanCheck)
                 try connectByMintingLockdownRecord(deviceIP: deviceIP, hostname: hostname)
                 route = fallbackRoute
                 return
@@ -522,12 +527,12 @@ final class DeviceConnection {
     /// as TCP does, or knocking on every port of whatever holds that address on
     /// the network. The backup is asked for in a moment this way.
     private func requireInReach(_ deviceIP: String, port: UInt16, opensDirectly: Bool,
-                                lanTarget: NetworkStatus.LANLoopbackTarget?) throws {
+                                lanCheck: LANCheck) throws {
         // Recheck before each pairing attempt. An open port alone mustn't
         // override a saved network restriction or a failed LAN probe.
-        if let lanTarget, Engine.allowedLANLoopbackTarget(deviceIP: deviceIP) == lanTarget { return }
+        if let target = lanCheck.target, Engine.allowedLANLoopbackTarget(deviceIP: deviceIP) == target { return }
         guard NetworkStatus.tunnelSource(to: deviceIP) == nil else { return }
-        if lanTarget != nil || Engine.savedLANNetwork != nil {
+        if lanCheck.required || Engine.savedLANNetwork != nil {
             throw TunnelError(kind: TunnelFailureRsdUnreachable,
                               advice: ConnectionHelp.couldNotConnect(opensDirectly: opensDirectly),
                               underlying: fail("no verified LAN loopback route to \(deviceIP)"))
